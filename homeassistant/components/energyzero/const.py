@@ -13,7 +13,6 @@ DEFAULT_ELECTRICITY_PRICE_INTERVAL = "hourly"
 DOMAIN: Final = "energyzero"
 LOGGER = logging.getLogger(__package__)
 SCAN_INTERVAL = timedelta(minutes=10)
-THRESHOLD_HOUR: Final = 14
 
 SERVICE_TYPE_DEVICE_NAMES = {
     "today_energy": "Electricity price",

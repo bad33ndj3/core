@@ -65,6 +65,9 @@
     }
   },
   "exceptions": {
+    "connection_error": {
+      "message": "Error communicating with the EnergyZero API."
+    },
     "invalid_date": {
       "message": "Invalid date provided. Got {date}"
     },
