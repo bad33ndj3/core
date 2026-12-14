@@ -92,14 +92,16 @@ async def test_sensor_ignores_missing_tomorrow_prices(
         "sensor.gas_price_next_hour_all_in_price",
     ],
 )
+@pytest.mark.parametrize("error", [EnergyZeroNoDataError, EnergyZeroConnectionError])
 async def test_no_gas_data(
     hass: HomeAssistant,
     mock_energyzero: MagicMock,
     mock_config_entry: MockConfigEntry,
     entity_id: str,
+    error: type[Exception],
 ) -> None:
     """Test the gas sensors are unknown when there are no gas prices."""
-    mock_energyzero.get_gas_prices.side_effect = EnergyZeroNoDataError
+    mock_energyzero.get_gas_prices.side_effect = error
 
     await setup_integration(hass, mock_config_entry)
 
@@ -130,9 +132,7 @@ async def test_known_prices_survive_failed_refresh(
     assert mock_energyzero.get_electricity_prices.await_count == 3
     assert mock_config_entry.runtime_data.last_update_success
     assert (state := hass.states.get("sensor.electricity_price_current_market_price"))
-    assert state.state == str(
-        mock_config_entry.runtime_data.data.electricity_market_today.current_price
-    )
+    assert state.state == "0.1105819"
 
     # Failed requests are not repeated before the retry interval.
     freezer.tick(SCAN_INTERVAL)
