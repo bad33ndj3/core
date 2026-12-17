@@ -151,7 +151,13 @@ async def test_electricity_interval(
 @pytest.mark.parametrize(
     ("selected", "minutes"), [("hourly", 60), ("quarter_hourly", 15)]
 )
-@pytest.mark.parametrize("missing_tomorrow", [False, True])
+@pytest.mark.parametrize(
+    ("missing_tomorrow", "requests"),
+    [
+        pytest.param(False, 2, id="tomorrow-known"),
+        pytest.param(True, 3, id="tomorrow-missing"),
+    ],
+)
 async def test_next_price_across_midnight(
     hass: HomeAssistant,
     hass_client: ClientSessionGenerator,
@@ -161,8 +167,9 @@ async def test_next_price_across_midnight(
     selected: str,
     minutes: int,
     missing_tomorrow: bool,
+    requests: int,
 ) -> None:
-    """Use tomorrow prices until the first scheduled refresh after midnight."""
+    """Reuse the prices of tomorrow at midnight, without requesting them again."""
     await hass.config.async_set_time_zone("Europe/Amsterdam")
     start = dt_util.start_of_local_day().astimezone(UTC)
     step = timedelta(minutes=minutes)
@@ -195,10 +202,7 @@ async def test_next_price_across_midnight(
     mock_energyzero.get_electricity_prices.side_effect = [
         today,
         tomorrow_result,
-        today,
-        tomorrow_result,
         tomorrow,
-        EnergyZeroNoDataError(),
     ]
     mock_config_entry.add_to_hass(hass)
     hass.config_entries.async_update_entry(
@@ -210,7 +214,7 @@ async def test_next_price_across_midnight(
     freezer.move_to("2026-04-10 21:52:00")
     async_fire_time_changed(hass)
     await hass.async_block_till_done(wait_background_tasks=True)
-    assert mock_energyzero.get_electricity_prices.await_count == 4
+    assert mock_energyzero.get_electricity_prices.await_count == 2
     for entity_id, value in (
         ("sensor.electricity_price_next_market_price", 0.0),
         ("sensor.electricity_price_next_all_in_price", 0.11),
@@ -230,7 +234,7 @@ async def test_next_price_across_midnight(
     assert diagnostics["electricity_all_in"]["next_price"] == (
         None if missing_tomorrow else 0.12
     )
-    assert mock_energyzero.get_electricity_prices.await_count == 4
+    assert mock_energyzero.get_electricity_prices.await_count == 2
 
     freezer.move_to("2026-04-10 22:02:00")
     async_fire_time_changed(hass)
@@ -241,4 +245,4 @@ async def test_next_price_across_midnight(
     ):
         assert (state := hass.states.get(entity_id))
         assert state.state == str(value)
-    assert mock_energyzero.get_electricity_prices.await_count == 6
+    assert mock_energyzero.get_electricity_prices.await_count == requests

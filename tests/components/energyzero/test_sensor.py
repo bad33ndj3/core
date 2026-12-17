@@ -1,10 +1,11 @@
 """Tests for the sensors provided by the EnergyZero integration."""
 
 from datetime import datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
-from energyzero import EnergyZeroNoDataError
+from energyzero import EnergyZeroConnectionError, EnergyZeroNoDataError
 from freezegun.api import FrozenDateTimeFactory
 import pytest
 from pytest_homeassistant.common import (
@@ -20,7 +21,11 @@ from homeassistant.components.energyzero.const import (
     DOMAIN,
     SCAN_INTERVAL,
 )
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.components.energyzero.coordinator import (
+    REFRESH_INTERVAL,
+    RETRY_INTERVAL,
+)
+from homeassistant.const import STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -79,54 +84,98 @@ async def test_sensor_ignores_missing_tomorrow_prices(
     assert hass.states.get("sensor.electricity_price_current_market_price")
 
 
-@pytest.mark.usefixtures("init_integration")
 @pytest.mark.parametrize(
-    ("service", "entity_id", "expected_state"),
+    "entity_id",
     [
-        (
-            "get_gas_prices",
-            "sensor.gas_price_current_hour_market_price",
-            STATE_UNKNOWN,
-        ),
-        (
-            "get_gas_prices",
-            "sensor.gas_price_next_hour_market_price",
-            STATE_UNKNOWN,
-        ),
-        (
-            "get_gas_prices",
-            "sensor.gas_price_current_hour_all_in_price",
-            STATE_UNKNOWN,
-        ),
-        (
-            "get_gas_prices",
-            "sensor.gas_price_next_hour_all_in_price",
-            STATE_UNKNOWN,
-        ),
-        (
-            "get_electricity_prices",
-            "sensor.electricity_price_current_market_price",
-            STATE_UNAVAILABLE,
-        ),
+        "sensor.gas_price_current_hour_market_price",
+        "sensor.gas_price_next_hour_market_price",
+        "sensor.gas_price_current_hour_all_in_price",
+        "sensor.gas_price_next_hour_all_in_price",
     ],
 )
-async def test_no_data(
+@pytest.mark.parametrize("error", [EnergyZeroNoDataError, EnergyZeroConnectionError])
+async def test_no_gas_data(
     hass: HomeAssistant,
     mock_energyzero: MagicMock,
-    freezer: FrozenDateTimeFactory,
-    service: str,
+    mock_config_entry: MockConfigEntry,
     entity_id: str,
-    expected_state: str,
+    error: type[Exception],
 ) -> None:
-    """Test the EnergyZero - No data available scenarios."""
-    getattr(mock_energyzero, service).side_effect = EnergyZeroNoDataError
+    """Test the gas sensors are unknown when there are no gas prices."""
+    mock_energyzero.get_gas_prices.side_effect = error
 
+    await setup_integration(hass, mock_config_entry)
+
+    assert (state := hass.states.get(entity_id))
+    assert state.state == STATE_UNKNOWN
+    assert mock_energyzero.get_gas_prices.await_count == 1
+
+
+@pytest.mark.freeze_time("2026-04-10 08:00:00")
+@pytest.mark.parametrize("error", [EnergyZeroNoDataError, EnergyZeroConnectionError])
+async def test_known_prices_survive_failed_refresh(
+    hass: HomeAssistant,
+    mock_energyzero: MagicMock,
+    mock_config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+    error: type[Exception],
+) -> None:
+    """Prices that are known keep being used when requesting them again fails."""
+    await hass.config.async_set_time_zone("Europe/Amsterdam")
+    await setup_integration(hass, mock_config_entry)
+    assert mock_energyzero.get_electricity_prices.await_count == 1
+    mock_energyzero.get_electricity_prices.side_effect = error
+
+    # Today is due again, and tomorrow is requested for the first time.
+    freezer.tick(REFRESH_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert mock_energyzero.get_electricity_prices.await_count == 3
+    assert mock_config_entry.runtime_data.last_update_success
+    assert (state := hass.states.get("sensor.electricity_price_current_market_price"))
+    assert state.state == "0.1105819"
+
+    # Failed requests are not repeated before the retry interval.
     freezer.tick(SCAN_INTERVAL)
     async_fire_time_changed(hass)
     await hass.async_block_till_done(wait_background_tasks=True)
+    assert mock_energyzero.get_electricity_prices.await_count == 3
 
-    assert (state := hass.states.get(entity_id))
-    assert state.state == expected_state
+    freezer.tick(RETRY_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert mock_energyzero.get_electricity_prices.await_count == 5
+    assert mock_config_entry.runtime_data.last_update_success
+
+
+@pytest.mark.freeze_time("2026-04-10 08:00:00")
+async def test_prices_are_not_requested_again_on_every_update(
+    hass: HomeAssistant,
+    mock_energyzero: MagicMock,
+    mock_config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Known prices are requested again only after the refresh interval."""
+    await hass.config.async_set_time_zone("Europe/Amsterdam")
+    await setup_integration(hass, mock_config_entry)
+    assert mock_energyzero.get_electricity_prices.await_count == 1
+    assert mock_energyzero.get_gas_prices.await_count == 1
+
+    for _ in range(5):
+        freezer.tick(SCAN_INTERVAL)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert mock_energyzero.get_electricity_prices.await_count == 1
+    assert mock_energyzero.get_gas_prices.await_count == 1
+
+    # Today and gas are due again, and tomorrow is requested for the first time.
+    freezer.tick(REFRESH_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert mock_energyzero.get_electricity_prices.await_count == 3
+    assert mock_energyzero.get_gas_prices.await_count == 2
 
 
 @pytest.mark.usefixtures("mock_energyzero")
@@ -365,7 +414,7 @@ async def test_gas_price_survives_calendar_rollover(
     mock_config_entry.add_to_hass(hass)
     with patch(
         "energyzero.api.rest.RESTClient._request",
-        side_effect=[electricity, gas, electricity] * 2,
+        side_effect=[electricity, gas, electricity, gas],
     ) as request:
         await hass.config_entries.async_setup(mock_config_entry.entry_id)
         await hass.async_block_till_done()
@@ -376,8 +425,161 @@ async def test_gas_price_survives_calendar_rollover(
         await hass.async_block_till_done(wait_background_tasks=True)
 
     assert request.await_args_list[1].kwargs["params"]["date"] == "09-04-2026"
-    assert request.await_args_list[4].kwargs["params"]["date"] == "10-04-2026"
+    assert request.await_count == 4
+    assert request.await_args_list[3].kwargs["params"]["date"] == "10-04-2026"
     assert (state := hass.states.get("sensor.gas_price_current_hour_market_price"))
     assert state.state == "0.54345990633176"
     assert (state := hass.states.get("sensor.gas_price_current_hour_all_in_price"))
     assert state.state == "1.27025850633176"
+
+
+def _gas_of_requested_day_only(gas: dict[str, Any], requested: str) -> dict[str, Any]:
+    """Return a gas response with only the price valid at noon of the date."""
+    day = datetime.strptime(requested, "%d-%m-%Y")
+    noon = datetime(
+        day.year, day.month, day.day, 12, tzinfo=ZoneInfo("Europe/Amsterdam")
+    )
+    return {
+        key: [
+            block
+            for block in value
+            if datetime.fromisoformat(block["start"])
+            <= noon
+            < datetime.fromisoformat(block["end"])
+        ]
+        if isinstance(value, list)
+        else value
+        for key, value in gas.items()
+    }
+
+
+@pytest.mark.parametrize(
+    ("moment", "gas_dates", "expected"),
+    [
+        pytest.param(
+            "2026-04-10T01:30:00+02:00",
+            ["10-04-2026", "09-04-2026"],
+            "0.54345990633176",
+            id="before-06",
+        ),
+        pytest.param(
+            "2026-04-10T07:00:00+02:00",
+            ["10-04-2026"],
+            "0.5468407201224",
+            id="after-06",
+        ),
+    ],
+)
+async def test_gas_price_when_only_the_requested_day_is_returned(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+    moment: str,
+    gas_dates: list[str],
+    expected: str,
+) -> None:
+    """The gas day that started yesterday is used until 06:00."""
+    await hass.config.async_set_time_zone("Europe/Amsterdam")
+    freezer.move_to(moment)
+    electricity = await async_load_json_object_fixture(
+        hass, "today_energy.json", DOMAIN
+    )
+    gas = await async_load_json_object_fixture(hass, "today_gas.json", DOMAIN)
+
+    def _request(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        params = kwargs["params"]
+        if params["energyType"] == "ENERGY_TYPE_GAS":
+            return _gas_of_requested_day_only(gas, params["date"])
+        return electricity
+
+    mock_config_entry.add_to_hass(hass)
+    with patch(
+        "energyzero.api.rest.RESTClient._request", side_effect=_request
+    ) as request:
+        await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    requested_gas_dates = [
+        call.kwargs["params"]["date"]
+        for call in request.await_args_list
+        if call.kwargs["params"]["energyType"] == "ENERGY_TYPE_GAS"
+    ]
+    assert requested_gas_dates == gas_dates
+    assert (state := hass.states.get("sensor.gas_price_current_hour_market_price"))
+    assert state.state == expected
+
+
+async def test_gas_day_of_yesterday_is_kept_across_midnight(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """At midnight only today is requested, and yesterday's price keeps applying."""
+    await hass.config.async_set_time_zone("Europe/Amsterdam")
+    freezer.move_to("2026-04-10T23:55:00+02:00")
+    electricity = await async_load_json_object_fixture(
+        hass, "today_energy.json", DOMAIN
+    )
+    gas = await async_load_json_object_fixture(hass, "today_gas.json", DOMAIN)
+
+    def _request(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        params = kwargs["params"]
+        if params["energyType"] == "ENERGY_TYPE_GAS":
+            return _gas_of_requested_day_only(gas, params["date"])
+        return electricity
+
+    mock_config_entry.add_to_hass(hass)
+    with patch(
+        "energyzero.api.rest.RESTClient._request", side_effect=_request
+    ) as request:
+        await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done()
+        assert (state := hass.states.get("sensor.gas_price_current_hour_market_price"))
+        assert state.state == "0.5468407201224"
+
+        freezer.tick(SCAN_INTERVAL)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    requested_gas_dates = [
+        call.kwargs["params"]["date"]
+        for call in request.await_args_list
+        if call.kwargs["params"]["energyType"] == "ENERGY_TYPE_GAS"
+    ]
+    assert requested_gas_dates == ["10-04-2026", "11-04-2026"]
+    assert (state := hass.states.get("sensor.gas_price_current_hour_market_price"))
+    assert state.state == "0.5468407201224"
+
+
+@pytest.mark.parametrize("error", [EnergyZeroNoDataError, EnergyZeroConnectionError])
+async def test_gas_day_of_yesterday_survives_failed_requests(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+    error: type[Exception],
+) -> None:
+    """Yesterday's gas price still applies when today's request fails."""
+    await hass.config.async_set_time_zone("Europe/Amsterdam")
+    freezer.move_to("2026-04-10T23:55:00+02:00")
+    electricity = await async_load_json_object_fixture(
+        hass, "today_energy.json", DOMAIN
+    )
+    gas = await async_load_json_object_fixture(hass, "today_gas.json", DOMAIN)
+    mock_config_entry.add_to_hass(hass)
+    with patch(
+        "energyzero.api.rest.RESTClient._request",
+        side_effect=[
+            electricity,
+            _gas_of_requested_day_only(gas, "10-04-2026"),
+            electricity,
+            error,
+        ],
+    ):
+        await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done()
+        freezer.tick(SCAN_INTERVAL)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert (state := hass.states.get("sensor.gas_price_current_hour_market_price"))
+    assert state.state == "0.5468407201224"

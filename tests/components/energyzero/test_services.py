@@ -871,7 +871,7 @@ async def test_gas_action_deduplicates_overlapping_days(
     mock_config_entry.add_to_hass(hass)
     with patch(
         "energyzero.api.rest.RESTClient._request",
-        side_effect=[electricity, gas, electricity, gas, gas],
+        side_effect=[electricity, gas, gas, gas],
     ):
         await hass.config_entries.async_setup(mock_config_entry.entry_id)
         await hass.async_block_till_done()
