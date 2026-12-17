@@ -167,14 +167,17 @@ class EnergyZeroDataUpdateCoordinator(DataUpdateCoordinator[EnergyZeroData]):
         self, price_type: PriceType, today: date, yesterday: date
     ) -> EnergyPrices | None:
         """Return the gas prices of today, with the gas day that started yesterday."""
-        if (prices := self._gas.prices.get(today, {}).get(price_type)) is None:
-            return None
-        if (previous := self._gas.prices.get(yesterday, {}).get(price_type)) is None:
-            return prices
+        known = [
+            prices
+            for day in (yesterday, today)
+            if (prices := self._gas.prices.get(day, {}).get(price_type)) is not None
+        ]
+        if len(known) < 2:
+            return known[0] if known else None
+        previous, current = known
         return EnergyPrices(
-            prices={**previous.prices, **prices.prices},
-            average_price=prices.average_price,
-            raw_blocks=[*previous.raw_blocks, *prices.raw_blocks],
+            prices={**previous.prices, **current.prices},
+            average_price=current.average_price,
         )
 
     @override
@@ -192,13 +195,11 @@ class EnergyZeroDataUpdateCoordinator(DataUpdateCoordinator[EnergyZeroData]):
         if now.hour >= TOMORROW_PRICES_HOUR:
             await self._async_refresh_prices(self._electricity, tomorrow, now)
 
-        # A gas price applies from 06:00 until 06:00 the next day: until then the
-        # price of today's response may not cover the current time yet.
+        # A gas price runs from 06:00 to 06:00: before 06:00 yesterday's still applies.
         if (
             yesterday not in self._gas.prices
             and (gas_today := self._gas.prices.get(today))
-            and gas_today[PriceType.MARKET_WITH_VAT].price_at_time(dt_util.utcnow())
-            is None
+            and gas_today[PriceType.MARKET_WITH_VAT].price_at_time(now) is None
         ):
             await self._async_refresh_prices(self._gas, yesterday, now)
 
