@@ -53,6 +53,7 @@ async def test_coordinator_requests_both_prices_with_vat(
     interval: Interval,
 ) -> None:
     """Test both VAT-inclusive streams share a request and the configured interval."""
+    await hass.config.async_set_time_zone("Europe/Amsterdam")
     mock_config_entry.add_to_hass(hass)
     hass.config_entries.async_update_entry(mock_config_entry, options=options)
     await hass.config_entries.async_setup(mock_config_entry.entry_id)
